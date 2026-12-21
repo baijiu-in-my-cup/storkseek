@@ -7,7 +7,7 @@
 services:
   storkseek:
     build: .
-    image: ghcr.io/smickovskid/storkseek-mcp:latest
+    image: ghcr.io/baijiu-in-my-cup/storkseek-mcp:latest
     container_name: storkseek
     init: true
     restart: unless-stopped
