@@ -46,7 +46,7 @@ from mcp.server.transport_security import (
 from mcp_types import ToolAnnotations
 from playwright._impl._api_structures import SetCookieParam
 from playwright._impl._connection import Connection
-from playwright.async_api import ElementHandle, Frame, Page
+from playwright.async_api import ElementHandle, Frame, Mouse, Page
 from playwright.async_api import Error as PlaywrightError
 from playwright.async_api import TimeoutError as PlaywrightTimeout
 from pydantic import Field
@@ -61,7 +61,7 @@ from starlette.responses import (
     Response,
     StreamingResponse,
 )
-from starlette.routing import Mount, Route, Router, WebSocketRoute
+from starlette.routing import Mount, WebSocketRoute
 from starlette.staticfiles import StaticFiles
 from starlette.types import ASGIApp, Receive, Scope, Send
 from starlette.websockets import WebSocketClose
@@ -83,10 +83,12 @@ from .browser import (
     vitals,
 )
 from .db import TIMED, db, now_ms, safe_args
-from .page_view import LIVE_HTML, live_socket, live_tab
+from .page_view import LIVE_HTML, end_controls, live_socket, live_tab
+from .pointer import pointer
 
 BODY_LIMIT = 4096  # forms and settings under SESSION_PATHS; the SDK caps its own routes
 NAV_ATTEMPTS = 3
+ELEMENT_MS = 5_000  # an element action keeps the browser's one mouse; it is scrolled to before
 
 log = logging.getLogger("storkseek")
 
@@ -106,9 +108,16 @@ ALLOWED_HOSTS = list(
 )
 DASH_USER = os.environ.get("DASH_USER") or "admin"
 DASH_PASSWORD = os.environ.get("DASH_PASSWORD", "")  # unset: build_app makes one (stored_password)
+MCP_TOKEN = os.environ.get("MCP_TOKEN", "").strip()
 PASSWORD_FILE = "dashboard-password"  # in the profile volume
 LIMIT = 20000
 STATIC = {"image", "font", "stylesheet", "media"}
+NO_ROWS = "(none)"
+NOT_FOUND = "not found"
+NO_LIVE_VIEW = "no such live view"
+NO_TAB = "no such tab"
+DASH_PATH = "/dashboard"
+LOGIN_PATH = "/login"
 
 mcp = MCPServer(
     "storkseek",
@@ -125,13 +134,13 @@ mcp = MCPServer(
     ),
     # MCP login (OAuth), always on: the issuer is PUBLIC_URL
     auth=AuthSettings.model_validate(
-        dict(
-            issuer_url=oauth.ISSUER,
-            resource_server_url=oauth.RESOURCE,
-            validate_token_resource=True,
-            client_registration_options=ClientRegistrationOptions(enabled=True),
-            revocation_options=RevocationOptions(enabled=True),
-        )
+        {
+            "issuer_url": oauth.ISSUER,
+            "resource_server_url": oauth.RESOURCE,
+            "validate_token_resource": True,
+            "client_registration_options": ClientRegistrationOptions(enabled=True),
+            "revocation_options": RevocationOptions(enabled=True),
+        }
     ),
     auth_server_provider=oauth.provider,
 )
@@ -231,31 +240,71 @@ return {title: a.title, byline: a.byline, published: a.publishedTime, site:
 )
 
 # The text an agent reads, in the isolated world: the body's innerText, then in document order the
-# text of each open shadow root (innerText leaves it out) and of each closed <details> (not
-# rendered, so not in innerText); aria-hidden="true" subtrees are left out of all three.
+# text of each shown open shadow root (innerText leaves it out) and of each shown closed <details>
+# (its content is not rendered, so not in innerText); aria-hidden="true" subtrees are left out of
+# all three.
 TEXT_JS = r"""() => {
   const HIDDEN = '[aria-hidden="true"]';
+  const SKIP = `${HIDDEN},script,style,template`;
   const BLOCK = /^(block|flex|grid|table|list-item|flow-root)/;
-  // innerText without aria-hidden subtrees: descend only where one is inside
-  const text = n => {
-    if (n.nodeType === Node.TEXT_NODE) return n.data.replace(/\s+/g, ' ');
-    if (n.nodeType !== Node.ELEMENT_NODE || n.matches(HIDDEN) || !n.checkVisibility()) return '';
-    const inner = n.querySelector(HIDDEN) ? [...n.childNodes].map(text).join('')
-       : n.innerText ?? '';
-    return BLOCK.test(getComputedStyle(n).display) ? `\n${inner}\n` : inner;
+  // What n renders inside: its slot, its parent, or the host of its shadow root. None for what
+  // never renders: a host's unslotted child, a filled slot's fallback, a closed <details>' content
+  const up = n => {
+    if (n.assignedSlot) return n.assignedSlot;
+    const p = n.parentElement;
+    if (!p) return n.getRootNode().host;
+    return p.shadowRoot || p.localName === 'slot' && p.assignedNodes().length ||
+       p.matches('details:not([open])') && n.localName !== 'summary' ? null : p;
   };
-  const raw = n => n.nodeType === Node.TEXT_NODE ? n.data : n.nodeType !== Node.ELEMENT_NODE ||
-     n.matches(`${HIDDEN},script,style,template`) ? '' : [...n.childNodes].map(raw).join(' ');
+  // checkVisibility() is false for display: contents, which renders its children: judge the
+  // nearest element it renders inside that has a box of its own
+  const shown = el => {
+    while (el && getComputedStyle(el).display === 'contents') el = up(el);
+    return !!el && el.checkVisibility();
+  };
+  // aria-hidden on n or on anything it renders inside, through slots and shadow hosts
+  const hidden = n => {
+    for (let e = n; e; e = up(e))
+      if (e.nodeType === Node.ELEMENT_NODE && e.matches(HIDDEN)) return true;
+    return false;
+  };
+  // innerText without aria-hidden subtrees: descend only where one is inside, or into a
+  // display: contents element, whose innerText includes a script or style that has it too
+  // (measured). The caller has judged what n renders inside.
+  const text = n => {
+    if (n.nodeType === Node.TEXT_NODE)
+      return getComputedStyle(up(n)).visibility === 'visible' ? n.data.replace(/\s+/g, ' ') : '';
+    if (n.nodeType !== Node.ELEMENT_NODE || n.matches(SKIP)) return '';
+    const display = getComputedStyle(n).display;
+    if (display !== 'contents' && !n.checkVisibility()) return '';
+    if (n.localName === 'br') return '\n';
+    const renders = c => { const p = up(c); return p === n || !!p && shown(p) && !hidden(p); };
+    const inner = display === 'contents' || mixed.has(n) || n.querySelector(HIDDEN)
+       ? [...n.childNodes].filter(renders).map(text).join('') : n.innerText ?? '';
+    return BLOCK.test(display) ? `\n${inner}\n` : inner;
+  };
+  // all text of a closed <details>, shadow trees included, slotted nodes in their slot's place
+  const raw = n => {
+    if (n.nodeType === Node.TEXT_NODE) return n.data;
+    if (n.nodeType !== Node.ELEMENT_NODE || n.matches(SKIP)) return '';
+    const slotted = n.localName === 'slot' ? n.assignedNodes() : [];
+    return (slotted.length ? slotted : [...(n.shadowRoot ?? n).childNodes]).map(raw).join(' ');
+  };
   const roots = [document], hosts = [];
   for (let i = 0; i < roots.length; i++)
     for (const el of roots[i].querySelectorAll('*'))
       if (el.shadowRoot) { roots.push(el.shadowRoot); hosts.push(el); }
-  const parts = [document.body ? text(document.body) : ''];
+  // innerText renders slotted nodes but ignores aria-hidden, and querySelector() does not cross
+  // shadow roots: never take innerText of a host or slot, or of anything holding one
+  const mixed = new Set();
+  for (const e of [...hosts, ...roots.flatMap(r => [...r.querySelectorAll('slot')])])
+    for (let a = e; a && !mixed.has(a); a = a.parentElement ?? a.getRootNode().host) mixed.add(a);
+  const parts = [document.body && shown(document.body) ? text(document.body) : ''];
   for (const host of hosts)
-    if (!host.closest(HIDDEN) && host.checkVisibility())
+    if (!hidden(host) && shown(host))
       parts.push([...host.shadowRoot.childNodes].map(text).join(''));
   for (const d of roots.flatMap(r => [...r.querySelectorAll('details:not([open])')]))
-    if (!d.parentElement?.closest(`details:not([open]),${HIDDEN}`))
+    if (shown(d) && !hidden(d) && !d.parentElement?.closest('details:not([open])'))
       parts.push([...d.childNodes].filter(n => n.nodeName !== 'SUMMARY').map(raw).join(' '));
   return parts.map(p => p.replace(/[ \t]+/g, ' ').replace(/ ?\n ?/g, '\n')
      .replace(/\n{3,}/g, '\n\n').trim()).filter(Boolean).join('\n\n');
@@ -339,6 +388,55 @@ FILM_TOOLS = frozenset(
 )
 
 
+def call_error(e: Exception, tool_name: str, started: float) -> tuple[str, bool]:
+    if isinstance(e, TimeoutError):  # CALL_MAX_S, or the mouse's shorter limit
+        return (
+            f"{tool_name} did not finish in {time.monotonic() - started:.1f} s; "
+            "the page or browser is not "
+            "responding. Actions were not replayed."
+        ), True
+    # TimeoutError too; the first line, not the call log below it
+    if isinstance(e, PlaywrightError):
+        return str(e).split("\n", 1)[0], True
+    if isinstance(e, (ValueError, FileNotFoundError)):  # BrowserConflictError is a ValueError
+        return str(e), True
+    if browser.dead:
+        # the browser or its driver died under the call: say so, not "Error executing tool"
+        return browser.last_reason, True
+    # a programming error: the crash, logged with its traceback
+    return f"{type(e).__name__}: {e}", False
+
+
+def record_call(
+    ctx: Context | None,
+    tab: str | None,
+    kwargs: dict,
+    call: dict,
+    started: float,
+    ok: bool,
+    error: str | None,
+) -> None:
+    ms = int((time.monotonic() - started) * 1000)
+    client = client_info(ctx)
+    db.action(
+        sid(ctx) if ctx else "",
+        client,
+        call["tool"],
+        tab,
+        kwargs,
+        ok,
+        ms,
+        call["at"],
+        error,
+    )
+    if tab:
+        browser.publish("call", {**call, "ok": ok, "ms": ms, "error": error}, tab)
+        if t := browser.tabs.get(tab):
+            t.agent = t.agent or client[0] or ""
+            if call["tool"] in FILM_TOOLS:
+                browser.film(t, call["tool"])
+
+
 def tool(*, annotations: ToolAnnotations, name: str | None = None) -> Callable:
     """mcp.tool with plain-text output whose anticipated failures reach the agent.
     The SDK sends only "Error executing tool X" for any exception but ToolError; a programming error
@@ -359,27 +457,11 @@ def tool(*, annotations: ToolAnnotations, name: str | None = None) -> Callable:
                 result = await asyncio.wait_for(fn(*args, **kwargs), CALL_MAX_S)
                 ok = True
                 return result
-            except TimeoutError as e:
-                error = (
-                    f"{tool_name} did not finish in {CALL_MAX_S} s; the page or browser is not "
-                    "responding. Actions were not replayed."
-                )
-                raise ToolError(error) from e
-            except (
-                PlaywrightError
-            ) as e:  # TimeoutError too; the first line, not the call log below it
-                error = str(e).split("\n", 1)[0]
-                raise ToolError(error) from e
-            except (ValueError, FileNotFoundError) as e:  # BrowserConflictError is a ValueError
-                error = str(e)
-                raise ToolError(error) from e
             except Exception as e:
-                if not browser.dead:  # a programming error: the crash, logged with its traceback
-                    error = f"{type(e).__name__}: {e}"
-                    raise
-                # the browser or its driver died under the call: say so, not "Error executing tool"
-                error = browser.last_reason
-                raise ToolError(error) from e
+                error, told = call_error(e, tool_name, started)
+                if told:
+                    raise ToolError(error) from e
+                raise
             except (
                 BaseException
             ) as e:  # a cancelled call: the agent saw no reason, history keeps the type
@@ -393,25 +475,7 @@ def tool(*, annotations: ToolAnnotations, name: str | None = None) -> Callable:
                 TOOL_TAB.reset(token)
                 TOOL_CALL.reset(call_token)
                 CALL_DEADLINE.reset(deadline_token)
-                ms = int((time.monotonic() - started) * 1000)
-                client = client_info(cast(Context | None, ctx))
-                db.action(
-                    sid(cast(Context, ctx)) if ctx else "",
-                    client,
-                    tool_name,
-                    tab,
-                    kwargs,
-                    ok,
-                    ms,
-                    call["at"],
-                    error,
-                )
-                if tab:
-                    browser.publish("call", {**call, "ok": ok, "ms": ms, "error": error}, tab)
-                    if t := browser.tabs.get(tab):
-                        t.agent = t.agent or client[0] or ""
-                        if tool_name in FILM_TOOLS:
-                            browser.film(t, tool_name)
+                record_call(cast(Context | None, ctx), tab, kwargs, call, started, ok, error)
 
         return mcp.tool(structured_output=False, annotations=annotations, name=name)(wrapper)
 
@@ -632,7 +696,8 @@ async def human_click(t: Tab, el: ElementHandle) -> None:
     if p := await point(el):
         await t.page.mouse.click(*p)
     else:
-        await el.click(timeout=15_000)
+        async with pointer.turn():
+            await el.click(timeout=ELEMENT_MS)
 
 
 async def expected(el: ElementHandle, ref: int, expect: str | None) -> None:
@@ -651,6 +716,16 @@ async def after_nav(t: Tab, url_before: str) -> None:
         await t.clear_refs()
 
 
+def outcome_kind(downloaded: bool, new_tabs: bool, navigated: bool, changes: int | None) -> str:
+    if downloaded:
+        return "download"
+    if new_tabs:
+        return "new_tab"
+    if navigated:
+        return "navigated"
+    return "dom_changed" if changes else "no_change"
+
+
 async def outcome(t: Tab, url: str, downloaded: bool = False, new_tabs: bool = False) -> str:
     """The line saying what an action did, the first that applies; MO_START ran before the
     action.
@@ -659,17 +734,8 @@ async def outcome(t: Tab, url: str, downloaded: bool = False, new_tabs: bool = F
         changes = await t.page.evaluate(MO_READ)
     except PlaywrightError:  # the document went away mid-read
         changes = None
-    kind = (
-        "download"
-        if downloaded
-        else "new_tab"
-        if new_tabs
-        else "navigated"
-        if t.page.url != url or changes is None
-        else "dom_changed"
-        if changes
-        else "no_change"
-    )
+    navigated = t.page.url != url or changes is None
+    kind = outcome_kind(downloaded, new_tabs, navigated, changes)
     return f"\noutcome: {kind}"
 
 
@@ -702,11 +768,12 @@ def dialog_plan(t: Tab, dialog: str | None, prompt_text: str | None) -> Iterator
     """The decision for every dialog this one action opens (prompt_text implies accept); yields a
     function giving the result lines for the dialogs seen so far. Never outlives the action.
     """
-    t.dialog_plan = (
-        ("accept", prompt_text)
-        if prompt_text is not None or dialog == "accept"
-        else (("dismiss", None) if dialog == "dismiss" else None)
-    )
+    if prompt_text is not None or dialog == "accept":
+        t.dialog_plan = ("accept", prompt_text)
+    elif dialog == "dismiss":
+        t.dialog_plan = ("dismiss", None)
+    else:
+        t.dialog_plan = None
     before = t.dialog_count
     try:
 
@@ -755,10 +822,10 @@ async def open_url(t: Tab, url: str) -> str | list:
     await t.clear_refs()
     before = len(t.downloads)
     warm = await browser.warm(t, url)
-    if warm.outcome == "challenge_elsewhere":
+    if warm.outcome == "challenge_elsewhere":  # named like every result: a new tab stays open
         return (
-            f"warmup: challenge preserved in tab {warm.challenge_tab}; requested_target: {url}. "
-            "Resolve there, then browse this target deliberately."
+            f"tab: {t.id}\nwarmup: challenge preserved in tab {warm.challenge_tab}; "
+            f"requested_target: {url}. Resolve there, then browse this target deliberately."
         )
     if warm.outcome == "challenge":
         return await page_text(t, 0, LIMIT)
@@ -798,15 +865,17 @@ def claim_goal(t: Tab, goal: str | None) -> None:
 
 
 @contextmanager
-def close_if_cancelled(tab_id: str | None) -> Iterator[None]:
-    """The tab a call opened closes if that call is cancelled: its caller never got the id.
-    None: the caller passed its own tab, which stays.
+def close_if_failed(tab_id: str | None) -> Iterator[None]:
+    """The tab a call opened closes if that call is cancelled or raises: its caller never got
+    the id. None: the caller passed its own tab, which stays.
     """
     try:
         yield
-    except asyncio.CancelledError:
+    except BaseException as e:
         if tab_id and (t := browser.tabs.get(tab_id)):
-            browser.spawn(browser.close_tab(t, "closed: the call that opened it was cancelled"))
+            why = "was cancelled" if isinstance(e, asyncio.CancelledError) else "failed"
+            reason = getattr(e, "close_reason", None) or f"closed: the call that opened it {why}"
+            browser.spawn(browser.close_tab(t, reason))
         raise
 
 
@@ -831,7 +900,7 @@ async def open_tab(ctx: Context, goal: str | None) -> str:
 
 async def navigate(url: str, ctx: Context, goal: str | None, tab: str | None) -> str | list:
     tab_id = tab or await open_tab(ctx, goal)
-    with close_if_cancelled(None if tab else tab_id):
+    with close_if_failed(None if tab else tab_id):
         async with browser.use(tab_id) as t:
             claim_goal(t, goal)
             return await open_url(t, url)
@@ -881,7 +950,38 @@ async def search(
     """
     if engine not in ENGINES:
         raise ValueError(f"engine must be one of {sorted(ENGINES)}")
-    return await navigate(ENGINES[engine] + quote(query), ctx, goal, tab)
+    tab_id = tab or await open_tab(ctx, goal)
+    with close_if_failed(None if tab else tab_id):
+        async with browser.use(tab_id) as t:
+            claim_goal(t, goal)
+            try:
+                return await open_url(t, ENGINES[engine] + quote(query))
+            except ValueError as e:
+                if not (why := refused(e)):
+                    raise
+            # The engine refused (rate limit or cooldown): one try on an independent index, in
+            # the same tab. Google, or Bing when Google refused (duckduckgo results come largely
+            # from Bing). The refusing host is not retried: RFC 6585 section 4, a 429 means "too
+            # many requests in a given amount of time", with Retry-After saying how long to wait.
+            other = "bing" if engine == "google" else "google"
+            try:
+                result = await open_url(t, ENGINES[other] + quote(query))
+            except Exception as e:  # any failure of the second engine (CancelledError passes)
+                second = refused(e) or str(e).rstrip(".") or type(e).__name__
+                msg = f"{engine}: {why}; {other}: {second}; no further fallback."
+                err = ValueError(msg)
+                err.close_reason = f"closed: the call that opened it failed ({msg})"  # type: ignore[attr-defined]
+                raise err from e
+            line = f"engine: {other} ({engine}: {why}; fell back)"
+            return f"{line}\n{result}" if isinstance(result, str) else [line, *result]
+
+
+def refused(e: Exception) -> str | None:
+    """'HTTP 429', 'HTTP 503' or 'cooldown' when the host refused the navigation; else None."""
+    if isinstance(e, BrowserConflictError) and str(e).startswith("Host cooldown on "):
+        return "cooldown"
+    m = re.match(r"HTTP (429|503);", str(e))
+    return f"HTTP {m.group(1)}" if m else None
 
 
 @tool(annotations=READ)
@@ -987,7 +1087,10 @@ async def page_navigation(
     method = {"back": "go_back", "forward": "go_forward", "reload": "reload"}[action]
     async with browser.use(tab) as t, browser.navigation(t.page.url):
         await t.clear_refs()
-        await getattr(t.page, method)(wait_until="domcontentloaded", timeout=60_000)
+        moved = getattr(t.page, method)(wait_until="domcontentloaded", timeout=60_000)
+        await (
+            pointer.start(moved, 0.5) if action == "reload" else moved
+        )  # reload raises the window
         return await head(t)
 
 
@@ -1096,14 +1199,15 @@ async def fill_form(fields: dict[str, str | bool], ctx: Context, *, tab: TabId) 
         for key, value in fields.items():
             el = await element(t, int(key))
             tag, kind = await el.evaluate("e => [e.tagName, (e.type || '').toLowerCase()]")
-            if tag == "SELECT":
-                await el.select_option(str(value))
-            elif kind in ("checkbox", "radio"):
-                await el.set_checked(
-                    value is True or str(value).lower() in ("true", "1", "yes", "on")
-                )
-            else:
-                await el.fill(str(value))
+            await el.scroll_into_view_if_needed(timeout=15_000)
+            async with pointer.turn():
+                if tag == "SELECT":
+                    await el.select_option(str(value), timeout=ELEMENT_MS)
+                elif kind in ("checkbox", "radio"):
+                    on = value is True or str(value).lower() in ("true", "1", "yes", "on")
+                    await el.set_checked(on, timeout=ELEMENT_MS)
+                else:
+                    await el.fill(str(value), timeout=ELEMENT_MS)
         return await head(t)
 
 
@@ -1125,7 +1229,10 @@ async def select_option(
     label. Use fill_form when updating several fields together.
     """
     async with browser.use(tab) as t, browser.navigation(t.page.url):
-        selected = await (await element(t, ref)).select_option(values)
+        el = await element(t, ref)
+        await el.scroll_into_view_if_needed(timeout=15_000)
+        async with pointer.turn():
+            selected = await el.select_option(values, timeout=ELEMENT_MS)
         return f"{await head(t)}\nselected: {selected}"
 
 
@@ -1139,7 +1246,8 @@ async def hover(ref: ElementRef, ctx: Context, *, tab: TabId) -> str:
         if p := await point(el):
             await t.page.mouse.move(*p)
         else:
-            await el.hover(timeout=15_000)
+            async with pointer.turn():
+                await el.hover(timeout=ELEMENT_MS)
         return await head(t)
 
 
@@ -1192,6 +1300,19 @@ async def screenshot(
         ]
 
 
+async def drag(m: Mouse, start: tuple[float, float], end: tuple[float, float]) -> None:
+    await m.move(*start)
+    await m.down()
+    try:
+        if any(map(browser.taken, browser.tabs.values())):
+            # a person waits for the mouse: skip the human pacing while the button is down
+            await Mouse.move(m, *end, steps=15)
+        else:
+            await m.move(*end, steps=15)
+    finally:
+        await m.up()
+
+
 @tool(annotations=ACT)
 async def mouse(
     x: float,
@@ -1223,13 +1344,7 @@ async def mouse(
         await t.page.evaluate(MO_START)
         m = t.page.mouse
         if action == "drag":
-            assert to_x is not None and to_y is not None
-            await m.move(x, y)
-            await m.down()
-            try:
-                await m.move(to_x, to_y, steps=15)
-            finally:
-                await m.up()
+            await drag(m, *points)
         elif action == "right":
             await m.click(x, y, button="right")
         elif action == "double":
@@ -1282,7 +1397,10 @@ async def download(
         else:
             async with browser.navigation(t.page.url):
                 assert ref is not None
-                await (await element(t, ref)).click(timeout=15_000)
+                el = await element(t, ref)
+                await el.scroll_into_view_if_needed(timeout=15_000)
+                async with pointer.turn():
+                    await el.click(timeout=ELEMENT_MS)
         return await file_result(t, await browser.new_downloads(t, before, 15))
 
 
@@ -1340,7 +1458,7 @@ async def tab_new(goal: str, ctx: Context, url: str | None = None) -> str | list
     warm-up/challenge rules. goal: 3-8 words on what you are researching in this tab.
     A tab closes after 600 s without a call; close it with tab_close when done."""
     tab_id = await open_tab(ctx, goal)
-    with close_if_cancelled(tab_id):
+    with close_if_failed(tab_id):
         async with browser.use(tab_id) as t:
             return await open_url(t, url) if url else await head(t)
 
@@ -1364,7 +1482,7 @@ async def console(ctx: Context, level: str | None = None, limit: int = 100, *, t
     """
     async with browser.use(tab) as t:
         rows = [r for r in t.console if not level or r.startswith(f"[{level}")]
-        return f"{await head(t)}\n\n" + (untrusted("\n".join(rows[-limit:])) if rows else "(none)")
+        return f"{await head(t)}\n\n" + (untrusted("\n".join(rows[-limit:])) if rows else NO_ROWS)
 
 
 @tool(annotations=READ)
@@ -1387,7 +1505,7 @@ async def network(
             for e in t.network
             if (static or e["type"] not in STATIC) and (not pattern or pattern.search(e["url"]))
         ]
-        return f"{await head(t)}\n\n" + ("\n".join(rows[-limit:]) or "(none)")
+        return f"{await head(t)}\n\n" + ("\n".join(rows[-limit:]) or NO_ROWS)
 
 
 SECRET_HEADERS = {"set-cookie", "cookie", "authorization", "proxy-authorization"}
@@ -1438,7 +1556,7 @@ async def dialogs(ctx: Context, *, tab: TabId) -> str:
     response, set dialog and any prompt_text on the click, press or type call that opens it.
     """
     async with browser.use(tab) as t:
-        return f"{await head(t)}\n\n" + (untrusted("\n".join(t.dialogs)) if t.dialogs else "(none)")
+        return f"{await head(t)}\n\n" + (untrusted("\n".join(t.dialogs)) if t.dialogs else NO_ROWS)
 
 
 COOKIE_KEYS = {
@@ -1550,6 +1668,7 @@ async def live_view(ctx: Context, *, tab: TabId) -> str:
 async def status(ctx: Context) -> str:
     """Browser state, open tabs, memory, exchange dir and versions."""
     age = f"{int(time.monotonic() - browser.launched)} s" if browser.ctx else "-"
+    anon = cgroup_anon()
     return "\n".join(
         [
             f"browser: {browser.state}, age {age}; last reason: {browser.last_reason or 'none'}",
@@ -1558,7 +1677,7 @@ async def status(ctx: Context) -> str:
             f"launch stages: {browser.launch_stages}; memory observation: {browser.memory}",
             f"tabs: {len(browser.tabs)} open (+1 anchor when up)",
             f"cookies: {await browser.cookie_count()}",
-            f"cgroup anon: {'unknown' if (anon := cgroup_anon()) is None else f'{anon >> 20} MB'}",
+            f"cgroup anon: {'unknown' if anon is None else f'{anon >> 20} MB'}",
             f"exchange dir: {await asyncio.to_thread(files.total_bytes) >> 20} MB",
             f"versions: camoufox {version('camoufox')}, browser {installed_verstr()}, "
             f"playwright {version('playwright')}, mcp {version('mcp')}",
@@ -1588,31 +1707,13 @@ async def get_file(request: Request) -> Response:
     try:
         path = files.path_of(name)
     except FileNotFoundError:
-        return Response("not found", status_code=404)
+        return Response(NOT_FOUND, status_code=404)
     return FileResponse(path, filename=path.name)
-
-
-NOVNC = (
-    Path(__file__).resolve().parents[2] / "novnc"
-)  # noVNC core, unpacked into the image (Dockerfile)
-
-
-async def novnc(request: Request) -> Response:  # mounted at /novnc behind gzip in build_app
-    path = (NOVNC / request.path_params["path"]).resolve()
-    if not path.is_relative_to(NOVNC) or not path.is_file():
-        return Response("not found", status_code=404)
-    return FileResponse(
-        path, headers={"cache-control": "no-cache"}
-    )  # noVNC's EMBEDDING.md: revalidate on upgrade
 
 
 @mcp.custom_route("/live/{tab}", methods=["GET"])
 async def live_page(request: Request) -> Response:
-    return (
-        HTMLResponse(LIVE_HTML)
-        if live_tab(request)
-        else Response("no such live view", status_code=404)
-    )
+    return HTMLResponse(LIVE_HTML) if live_tab(request) else Response(NO_LIVE_VIEW, status_code=404)
 
 
 @mcp.custom_route("/live/{tab}/release", methods=["POST"])
@@ -1620,11 +1721,15 @@ async def live_release(request: Request) -> Response:
     """Hand the tab back to automation and revoke the live key."""
     t = live_tab(request)
     if not t:
-        return Response("no such live view", status_code=404)
+        return Response(NO_LIVE_VIEW, status_code=404)
+    # first, as an input event of theirs can hold the tab while it waits for the mouse
+    await end_controls(t)
     try:
         async with browser.manual(t):
             if live_tab(request) is not t:
-                return Response("no such live view", status_code=404)
+                return Response(NO_LIVE_VIEW, status_code=404)
+            if pointer.hold:
+                await pointer.let_go(t.page.mouse)
             browser.release_takeover(t)
     except BrowserConflictError as e:
         return Response(str(e), status_code=409)
@@ -1685,7 +1790,7 @@ def may_log_in(request: Request) -> bool:
 
 def safe_next(n: str) -> str:
     """Local path only: no '//host' or '/\\host' (browsers read a backslash as a slash)."""
-    return n if n.startswith("/") and not n.startswith("//") and "\\" not in n else "/dashboard"
+    return n if n.startswith("/") and not n.startswith("//") and "\\" not in n else DASH_PATH
 
 
 def dash_denied(request: Request) -> Response | None:
@@ -1693,7 +1798,7 @@ def dash_denied(request: Request) -> Response | None:
     if not (DASH_USER and DASH_PASSWORD):
         return Response("dashboard off: set DASH_USER and DASH_PASSWORD", status_code=503)
     path = request.url.path
-    if path in ("/login", "/logout") or valid_session(request.cookies.get(COOKIE)):
+    if path in (LOGIN_PATH, "/logout") or valid_session(request.cookies.get(COOKIE)):
         return None
     if path in (*DASH_PAGES, "/oauth/consent") and request.method == "GET":
         return RedirectResponse(
@@ -1703,14 +1808,14 @@ def dash_denied(request: Request) -> Response | None:
     return JSONResponse({"error": "unauthorized"}, status_code=401)
 
 
-@mcp.custom_route("/login", methods=["GET"])
+@mcp.custom_route(LOGIN_PATH, methods=["GET"])
 async def login_page(request: Request) -> Response:
     if not may_log_in(request):
-        return RedirectResponse(PUBLIC_URL + "/login")
+        return RedirectResponse(PUBLIC_URL + LOGIN_PATH)
     return web_page("login.html")
 
 
-@mcp.custom_route("/login", methods=["POST"])
+@mcp.custom_route(LOGIN_PATH, methods=["POST"])
 async def login(request: Request) -> Response:
     if not may_log_in(request):
         return Response(f"log in over {PUBLIC_URL}", status_code=403)
@@ -1718,7 +1823,7 @@ async def login(request: Request) -> Response:
     user, pw = (form.get(k, [""])[0] for k in ("username", "password"))
     ok = secrets.compare_digest(user.encode(), DASH_USER.encode())
     ok &= secrets.compare_digest(pw.encode(), DASH_PASSWORD.encode())
-    nxt = safe_next(request.query_params.get("next", "/dashboard"))
+    nxt = safe_next(request.query_params.get("next", DASH_PATH))
     if not ok:  # no lockout; use a long random DASH_PASSWORD. Add one if that is not enough.
         log.warning("dashboard login failed")
         return RedirectResponse("/login?bad=1&next=" + quote(nxt, safe=""), 303)
@@ -1731,7 +1836,7 @@ async def login(request: Request) -> Response:
 
 @mcp.custom_route("/logout", methods=["GET"])
 async def logout(request: Request) -> Response:
-    response = RedirectResponse("/login", 303)
+    response = RedirectResponse(LOGIN_PATH, 303)
     response.delete_cookie(COOKIE, httponly=True, secure=True, samesite="lax")
     return response
 
@@ -1794,10 +1899,10 @@ async def root(request: Request) -> Response:
     """The site's front page is the dashboard (which sends a visitor without a session to
     /login).
     """
-    return RedirectResponse("/dashboard", 303)
+    return RedirectResponse(DASH_PATH, 303)
 
 
-DASH_PAGES = ("/dashboard", "/dashboard/history", "/dashboard/settings")
+DASH_PAGES = (DASH_PATH, "/dashboard/history", "/dashboard/settings")
 
 
 @mcp.custom_route(DASH_PAGES[0], methods=["GET"])
@@ -1821,7 +1926,7 @@ async def title_of(t: Tab) -> str:
 async def dash_state() -> dict:
     now, wall = time.monotonic(), time.time()
     rows = []
-    for t in list(browser.tabs.values()):
+    for t in browser.tabs.values():
         rows.append(
             {
                 "id": t.id,
@@ -2038,7 +2143,7 @@ async def dashboard_history_shot(request: Request) -> Response:
     """One timeline frame. Retention can recycle its numeric id."""
     rows = await db.read("SELECT webp FROM shot WHERE id = ?", (request.path_params["id"],))
     if not rows:
-        return Response("not found", status_code=404)
+        return Response(NOT_FOUND, status_code=404)
     return Response(
         rows[0][0],
         media_type="image/webp",
@@ -2051,6 +2156,18 @@ def sse(kind: str, data: object) -> str:
 
 
 STATE_EVERY = 5  # also keeps proxies from timing the stream out, so no separate ping comment
+
+
+def unsent(viewer: Viewer) -> Iterator[tuple[str, object]]:
+    while viewer.events:
+        yield viewer.events.popleft()
+    if viewer.dropped:
+        yield "dropped", viewer.dropped
+        viewer.dropped = 0
+    if viewer.frame:
+        ts, data = viewer.frame
+        viewer.frame = None
+        yield "frame", {"ts": ts, "jpg": base64.b64encode(data).decode()}
 
 
 @mcp.custom_route("/dashboard/events", methods=["GET"])
@@ -2091,17 +2208,9 @@ async def dashboard_events(request: Request) -> Response:
                     )
                 viewer.wake.clear()
                 dirty = False
-                while viewer.events:
-                    kind, data = viewer.events.popleft()
+                for kind, data in unsent(viewer):
                     dirty |= kind == "life"
                     yield sse(kind, data)
-                if viewer.dropped:
-                    yield sse("dropped", viewer.dropped)
-                    viewer.dropped = 0
-                if viewer.frame:
-                    ts, data = viewer.frame
-                    viewer.frame = None
-                    yield sse("frame", {"ts": ts, "jpg": base64.b64encode(data).decode()})
                 if dirty or time.monotonic() >= next_state:
                     yield sse("state", await overview.read())
                     next_state = time.monotonic() + STATE_EVERY
@@ -2119,7 +2228,7 @@ async def dashboard_events(request: Request) -> Response:
 async def dashboard_shot(request: Request) -> Response:
     t = browser.tabs.get(request.path_params["tab"])
     if not t:
-        return Response("no such tab", status_code=404)
+        return Response(NO_TAB, status_code=404)
     quality = 80 if "full" in request.query_params else 45
     # a new JPEG only after activity: repainting idle tabs undoes a memory minimize
     key = (t.last_used, t.page.url, quality)
@@ -2133,7 +2242,7 @@ async def dashboard_file(request: Request) -> Response:
     try:
         path = files.path_of(request.path_params["name"])
     except FileNotFoundError:
-        return Response("not found", status_code=404)
+        return Response(NOT_FOUND, status_code=404)
     return FileResponse(path, filename=path.name)
 
 
@@ -2141,7 +2250,7 @@ async def dashboard_file(request: Request) -> Response:
 async def dashboard_close_tab(request: Request) -> Response:
     t = browser.tabs.get(request.path_params["tab"])
     if not t:
-        return Response("no such tab", status_code=404)
+        return Response(NO_TAB, status_code=404)
     log.info("dashboard: closing tab %s", t.id)
     try:
         await browser.close_tab(t, "closed from the dashboard")
@@ -2157,7 +2266,7 @@ async def dashboard_takeover(request: Request) -> Response:
     """
     t = browser.tabs.get(request.path_params["tab"])
     if not t:
-        return Response("no such tab", status_code=404)
+        return Response(NO_TAB, status_code=404)
     try:
         await browser.start_takeover(t)
     except BrowserConflictError as e:
@@ -2349,7 +2458,11 @@ async def dashboard_save_settings(request: Request) -> Response:
     return JSONResponse(settings_rows())
 
 
-SESSION_PATHS = ("/dashboard", "/login", "/logout", "/oauth/consent")
+SESSION_PATHS = (DASH_PATH, LOGIN_PATH, "/logout", "/oauth/consent")
+
+
+def session_path(path: str) -> bool:
+    return path in SESSION_PATHS or path.startswith("/dashboard/")
 
 
 class Guard:
@@ -2374,7 +2487,7 @@ class Guard:
             if path == "/token":
                 oauth.user_agent.set(request.headers.get("user-agent", ""))
             denied = await self.security.validate_request(request)
-            if path in SESSION_PATHS or path.startswith("/dashboard/"):
+            if session_path(path):
                 denied = denied or dash_denied(request)
                 if not denied:
                     return await self.limited(scope, receive, send)
@@ -2400,10 +2513,11 @@ def build_app() -> Guard:
     global DASH_PASSWORD  # noqa: PLW0603 -- read by login and sessions; set once at start
     DASH_PASSWORD = DASH_PASSWORD or stored_password()
     files.LINK_KEY = files.link_key(DASH_PASSWORD)
-    oauth.provider.load(DASH_PASSWORD)
+    oauth.provider.load(DASH_PASSWORD, MCP_TOKEN)
     # every read of it is done (module import, or the argument above): Camoufox inherits this
     # environment
     os.environ.pop("DASH_PASSWORD", None)
+    os.environ.pop("MCP_TOKEN", None)
     settings = TransportSecuritySettings(
         allowed_hosts=ALLOWED_HOSTS,
         allowed_origins=[f"http://{h}" for h in ALLOWED_HOSTS]
@@ -2418,9 +2532,6 @@ def build_app() -> Guard:
     # is HTML only
     app.router.routes.append(
         Mount("/assets", GZipMiddleware(StaticFiles(directory=WEB / "assets", check_dir=False)))
-    )
-    app.router.routes.append(
-        Mount("/novnc", GZipMiddleware(Router([Route("/{path:path}", novnc)])))
     )
     inner = app.router.lifespan_context
 
@@ -2453,7 +2564,7 @@ def dump_waits(*_: object) -> None:
     """
     out = io.StringIO()
     for conn in (o for o in gc.get_objects() if isinstance(o, Connection)):
-        for cid, callback in list(conn._callbacks.items()):
+        for cid, callback in conn._callbacks.items():
             if not callback.future.done():
                 out.write(f"pending Playwright call #{cid}, called from:\n")
                 out.write("".join(callback.stack_trace.format()))

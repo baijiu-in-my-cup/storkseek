@@ -2,10 +2,12 @@ import { Show } from "solid-js";
 import s from "./LiveView.module.css";
 import { dash, focusedTab, frame } from "./state";
 
-/** The screencast picture, or, while this window has taken the tab over, its VNC view. */
+/** The screencast picture, or, while this window has taken the tab over, its control view. */
 export function LiveView() {
-  const hint = () =>
-    !focusedTab() ? "Pick a tab to watch it live." : frame() ? "" : "Waiting for frames";
+  const hint = () => {
+    if (!focusedTab()) return "Pick a tab to watch it live.";
+    return frame() ? "" : "Waiting for frames";
+  };
   return (
     <div class={s.view}>
       <Show
@@ -27,7 +29,7 @@ export function LiveView() {
         }
       >
         {(url) => (
-          <iframe class={s.vnc} src={`${url()}#embed`} title="Control of the selected tab" />
+          <iframe class={s.control} src={`${url()}#embed`} title="Control of the selected tab" />
         )}
       </Show>
     </div>

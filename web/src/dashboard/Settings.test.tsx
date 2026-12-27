@@ -1,9 +1,9 @@
 import { flush } from "solid-js";
 import { afterEach, expect, test, vi } from "vitest";
 import type { Setting } from "../lib/types";
-import { required } from "../required";
+import { required } from "../testing/required";
+import { byText, mount, text } from "../testing/testing";
 import { Settings } from "./Settings";
-import { byText, mount, text } from "./testing";
 
 const row = (key: string, group: string, value: number): Setting => ({
   key,
@@ -58,7 +58,7 @@ test("groups the settings, saves only the changed one, shows what the server kep
   await settle();
   expect(posts).toEqual([{ b: 60 }]);
   expect(required(el.querySelector<HTMLInputElement>("input[name=b]")).value).toBe("60");
-  expect(text(el.querySelector("[role=status]"))).toMatch(/^Saved/);
+  expect(text(el.querySelector("output"))).toMatch(/^Saved/);
   expect(save.disabled).toBe(true);
   dispose();
 });

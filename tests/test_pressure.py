@@ -56,10 +56,9 @@ def test_lines_are_shares_of_memory_max():
     assert pressure(sample(2.0))[0] is None  # 67%
     assert pressure(sample(2.2))[0] == "soft"  # 73%
     level, numbers = pressure(sample(2.7))  # 90%
+    assert level == "hard"
     assert (
-        level == "hard"
-        and numbers
-        == "anon+shmem 2764 MB of memory.max 3072 MB (soft line 2150 MB, hard line 2611 MB)"
+        numbers == "anon+shmem 2764 MB of memory.max 3072 MB (soft line 2150 MB, hard line 2611 MB)"
     )
     assert pressure({"max": "max", "anon": 1, "shmem": 1}) == (None, "")
     assert pressure({"max": 3 * GB, "anon": None, "shmem": None}) == (None, "")
@@ -80,7 +79,8 @@ def test_soft_line_minimizes_at_most_once_per_minute():
             b.minimized_at -= module.MINIMIZE_EVERY
             await b.relieve()
             assert kill.call_count == 2
-        assert b.outcomes.hosts[""]["memory_minimize"] == 2 and list(b.tabs) == ["t1"]
+        assert b.outcomes.hosts[""]["memory_minimize"] == 2
+        assert list(b.tabs) == ["t1"]
 
     asyncio.run(run())
 
@@ -109,7 +109,8 @@ def test_hard_line_closes_idle_tabs_lru_while_a_tool_is_in_flight():
                 await b.relieve()
                 assert set(b.tabs) == {"busy", "taken"}
                 await b.relieve()  # only locked or taken tabs left: nothing to do
-                assert set(b.tabs) == {"busy", "taken"} and b.ctx is not None
+                assert set(b.tabs) == {"busy", "taken"}
+                assert b.ctx is not None
         assert b.outcomes.hosts[""]["retirement_memory_tab"] == 2
         assert b.gone("old").startswith(
             "No tab 'old': closed under memory pressure: anon+shmem 2764 MB of memory.max 3072 MB"
@@ -191,7 +192,8 @@ def test_two_admissions_never_close_the_same_tab_or_a_busy_one():
             await entered.wait()
             others = [asyncio.create_task(b.new_tab("s")) for _ in range(2)]
             await asyncio.sleep(0)
-            assert samples.call_count == 2 and set(b.tabs) == {"c", "recent"}
+            assert samples.call_count == 2
+            assert set(b.tabs) == {"c", "recent"}
             release.set()
             got = await asyncio.gather(first, *others, return_exceptions=True)
         assert set(b.tabs) == {"recent"}  # a and c went, one each; the third was refused
@@ -240,7 +242,8 @@ def test_hard_line_with_every_tab_busy_kills_the_largest_content_process():
             async with one.lock, two.lock:
                 await b.reap()
         kill.assert_called_once_with(12, module.signal.SIGKILL)
-        assert b.outcomes.hosts[""]["retirement_memory_process"] == 1 and set(b.tabs) == {
+        assert b.outcomes.hosts[""]["retirement_memory_process"] == 1
+        assert set(b.tabs) == {
             "t1",
             "t2",
         }
@@ -296,9 +299,11 @@ def test_minimize_report_deleted_but_older_dumps_kept(tmp_path, monkeypatch):
     old.write_bytes(b"x")
     os.utime(old, (1000, 1000))
     since = time.time() - 1
-    assert drop_report(since) is False and old.exists()
+    assert drop_report(since) is False
+    assert old.exists()
     (tmp_path / "unified-memory-report-2-42.json.gz").write_bytes(b"x")
-    assert drop_report(since) is True and [p.name for p in tmp_path.iterdir()] == [old.name]
+    assert drop_report(since) is True
+    assert [p.name for p in tmp_path.iterdir()] == [old.name]
 
 
 def test_no_cgroup_no_action():
@@ -308,7 +313,8 @@ def test_no_cgroup_no_action():
         with patch.object(module.os, "kill") as kill:
             await b.relieve()
         kill.assert_not_called()
-        assert b.level is None and list(b.tabs) == ["t1"]
+        assert b.level is None
+        assert list(b.tabs) == ["t1"]
 
     asyncio.run(run())
 
@@ -386,7 +392,8 @@ def test_reap_discards_process_scan_if_context_changes(monkeypatch):
     ):
         asyncio.run(b.reap())
     kill.assert_not_called()
-    assert b.ctx is replacement and not b.memory
+    assert b.ctx is replacement
+    assert not b.memory
 
 
 def test_memory_max_events_are_hard_pressure_below_the_lines():
@@ -423,7 +430,9 @@ def test_deferred_creation_rechecks_after_hard_pressure_and_one_retirement(monke
         samples = [sample(2.8), sample(2.7), sample(1.5)]
 
         async def reclaim(delay):
-            assert delay == 30 and b.inflight == 0 and not b.admission_lock.locked()
+            assert delay == 30
+            assert b.inflight == 0
+            assert not b.admission_lock.locked()
             assert set(b.tabs) == {"active"}
 
         with (
@@ -477,7 +486,8 @@ def test_creation_retry_deadline_cancellation_and_ambiguous_timeout(monkeypatch)
             b.new_tab.side_effect = BrowserConflictError("new_page timed out")
             with pytest.raises(BrowserConflictError, match="timed out"):
                 await app.open_tab(None, "fixture")
-            assert sleep.await_count == 1 and b.new_tab.await_count == 5
+            assert sleep.await_count == 1
+            assert b.new_tab.await_count == 5
 
     asyncio.run(run())
 
@@ -546,7 +556,8 @@ def test_unsuccessful_close_retains_victim(failure):
             pytest.raises(type(failure)),
         ):
             await b.new_tab("s")
-        assert b.tabs == {"old": old} and not b.lost
+        assert b.tabs == {"old": old}
+        assert not b.lost
         assert not b.outcomes.hosts.get("", {}).get("tab_evicted_memory")
         b.ctx.new_page.assert_not_awaited()
 
@@ -570,5 +581,184 @@ def test_retirement_during_eviction_fails_before_creation():
         ):
             await b.new_tab("s")
         ctx.new_page.assert_not_awaited()
+
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize(
+    "found, age, kept",
+    [(False, 10, True), (True, 10, False), (False, module.REPORT_TTL + 1, False)],
+)
+def test_a_minimize_report_is_looked_for_until_found_or_expired(found, age, kept):
+    b = browser_with()
+    b.report_since = since = time.time() - age
+    with patch.object(module, "drop_report", return_value=found) as look:
+        asyncio.run(b.relieve())
+    look.assert_called_once_with(since)
+    assert b.report_since == (since if kept else 0.0)
+
+
+def test_relieve_stops_when_the_browser_is_replaced_during_the_report_scan():
+    b = browser_with(tab("t1", 900))
+    b.memory, b.report_since, b.level = sample(2.7), time.time(), "soft"
+
+    def replace(_):
+        b.ctx = object()
+        return False
+
+    with (
+        patch.object(module, "drop_report", replace),
+        patch.object(module.os, "kill") as kill,
+    ):
+        asyncio.run(b.relieve())
+        b.memory["parent_pid"] = None  # nothing to minimize: the next step would close the tab
+        b.minimized_at = time.monotonic() - 30
+        asyncio.run(b.relieve())
+    kill.assert_not_called()
+    assert b.level == "soft"
+    assert list(b.tabs) == ["t1"]
+
+
+def test_a_browser_process_that_is_gone_does_not_count_as_minimized():
+    b = browser_with(tab("t1", 900))
+    b.memory, before = sample(2.2), b.minimized_at
+    with patch.object(module.os, "kill", side_effect=ProcessLookupError) as kill:
+        asyncio.run(b.relieve())
+    kill.assert_called_once_with(4242, module.signal.SIGRTMIN + 1)
+    assert b.minimized_at == before
+    assert "memory_minimize" not in b.outcomes.hosts.get("", {})
+
+
+def test_a_content_process_that_is_gone_does_not_count_as_killed():
+    async def run():
+        busy = tab("t1", 900)
+        b = browser_with(busy)
+        b.memory = sample(2.7, content=[(11, 300_000)])
+        b.minimized_at = before = time.monotonic() - 30
+        with patch.object(module.os, "kill", side_effect=ProcessLookupError) as kill:
+            async with busy.lock:
+                await b.relieve()
+        kill.assert_called_once_with(11, module.signal.SIGKILL)
+        assert b.minimized_at == before
+        assert "retirement_memory_process" not in b.outcomes.hosts.get("", {})
+
+    asyncio.run(run())
+
+
+async def closed_after_the_lock(b, work, replaced):
+    """Run `work` with the browser's lock held until it waits for it; how often it then closes the
+    browser, which is another one by then when `replaced`.
+    """
+    b._close = AsyncMock()
+    async with asyncio.timeout(3):
+        async with b.lock:
+            task = asyncio.create_task(work())
+            while not (b.lock._waiters or task.done()):
+                await asyncio.sleep(0.002)
+            b._close.assert_not_awaited()
+            if replaced:
+                b.ctx = object()
+        await task
+    return b._close.await_count
+
+
+def over_the_hard_line():
+    b = browser_with()
+    b.memory, b.minimized_at = sample(2.7), time.monotonic() - 30
+    return b
+
+
+def test_the_last_retirement_waits_for_the_lock_and_spares_a_new_browser():
+    b = over_the_hard_line()
+    assert asyncio.run(closed_after_the_lock(b, b.relieve, replaced=True)) == 0
+
+
+def test_the_last_retirement_goes_on_once_the_lock_is_free():
+    b = over_the_hard_line()
+    assert asyncio.run(closed_after_the_lock(b, b.relieve, replaced=False)) == 1
+
+
+@pytest.fixture
+def calm(monkeypatch):
+    """`reap` finds no memory pressure and no processes."""
+    monkeypatch.setattr(module, "memory_sample", lambda *_: sample(1.0))
+    monkeypatch.setattr(module, "proc_memory", lambda: {"parent_pid": None})
+
+
+def crashed_browser():
+    """Dead, and past every other limit too."""
+    b = browser_with()
+    b.dead, b.empty_since = True, time.monotonic() - module.BROWSER_IDLE - 1
+    b.launched = time.monotonic() - module.MAX_AGE - 1
+    return b
+
+
+def idle_browser():
+    b = browser_with()
+    b.launched, b.empty_since = time.monotonic(), time.monotonic() - module.BROWSER_IDLE - 1
+    return b
+
+
+def old_browser():
+    b = browser_with(tab("t1", 1))
+    b.launched = time.monotonic() - module.MAX_AGE - 1
+    return b
+
+
+@pytest.mark.parametrize(
+    "browser, reason, cause",
+    [
+        (crashed_browser, "browser crashed or disconnected", "crash"),
+        (idle_browser, "no session tab for 120 s", "idle"),
+        (old_browser, "browser older than 21600 s", "age"),
+    ],
+)
+def test_reap_closes_the_browser(calm, browser, reason, cause):
+    async def run():
+        b = browser()
+        b._close = AsyncMock()
+        await b.reap()
+        b._close.assert_awaited_once_with(reason, cause)
+
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize("use", ["inflight", "admission"])
+def test_reap_leaves_a_browser_in_use(calm, use):
+    async def run():
+        b = crashed_browser()
+        b._close = AsyncMock()
+        if use == "inflight":
+            b.inflight = 1
+        else:
+            await b.admission_lock.acquire()
+        await b.reap()
+        b._close.assert_not_awaited()
+
+    asyncio.run(run())
+
+
+def test_reap_waits_for_the_lock_and_spares_a_new_browser(calm):
+    b = crashed_browser()
+    assert asyncio.run(closed_after_the_lock(b, b.reap, replaced=True)) == 0
+
+
+def test_reap_goes_on_once_the_lock_is_free(calm):
+    b = crashed_browser()
+    assert asyncio.run(closed_after_the_lock(b, b.reap, replaced=False)) == 1
+
+
+def test_reap_closes_only_a_free_idle_tab(calm):
+    async def run():
+        idle = module.TAB_IDLE + 1
+        free, locked, taken = tab("free", idle), tab("locked", idle), tab("taken", idle)
+        taken.takeover, taken.live_seen = True, time.monotonic()
+        b = browser_with(free, locked, taken)
+        b.launched = time.monotonic()
+        async with locked.lock:
+            await b.reap()
+        assert set(b.tabs) == {"locked", "taken"}
+        assert b.lost["free"][0] == "closed after 600 s idle"
+        free.page.close.assert_awaited_once()
 
     asyncio.run(run())

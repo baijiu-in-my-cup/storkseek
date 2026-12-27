@@ -4,20 +4,21 @@ import asyncio
 import json
 import os
 import time
-from contextlib import asynccontextmanager
+from contextlib import asynccontextmanager, suppress
 from types import SimpleNamespace
 from typing import ClassVar
-from unittest.mock import AsyncMock
+from unittest.mock import AsyncMock, Mock, call
 from urllib.parse import urlparse
 
 import pytest
 from camoufox.pkgman import launch_path
 from mcp.server.mcpserver.exceptions import ToolError
 from playwright.async_api import Error as PlaywrightError
+from playwright.async_api import TimeoutError as PlaywrightTimeout
 from playwright.async_api import async_playwright
 
 from storkseek import app, detect, files
-from storkseek.browser import Browser, Tab, WarmResult
+from storkseek.browser import TOOL_CALL, TOOL_TAB, Browser, Tab, WarmResult
 
 GONE = (
     "JSHandle.get_properties: Execution context was destroyed, most likely because of a navigation"
@@ -76,15 +77,15 @@ def on_tab(monkeypatch, t):
 
 def test_collect_refs_reads_again_after_a_navigation():
     t = tab(Page(fail=2))
-    assert (
-        asyncio.run(app.collect_refs(t)) == (["[1] <a> link"], 1)
-        and t.refs == {1: "el"}
-        and t.page.waits == 2
-    )
+    assert asyncio.run(app.collect_refs(t)) == (["[1] <a> link"], 1)
+    assert t.refs == {1: "el"}
+    assert t.page.waits == 2
+    collect = app.collect_refs(tab(Page(fail=3)))
     with pytest.raises(PlaywrightError):  # still navigating after 3 reads: report it
-        asyncio.run(app.collect_refs(tab(Page(fail=3))))
+        asyncio.run(collect)
+    collect = app.collect_refs(tab(Page(fail=1, error="boom")))
     with pytest.raises(PlaywrightError):  # other errors are not retried
-        asyncio.run(app.collect_refs(tab(Page(fail=1, error="boom"))))
+        asyncio.run(collect)
 
 
 def test_click_that_closes_its_page(monkeypatch):
@@ -160,12 +161,15 @@ def test_goto_goes_again_when_the_page_interrupts_it():
 
     cut = 'Page.goto: Navigation to "http://x/" is interrupted by another navigation to "http://x/"'
     page = Nav([cut, "Page.goto: NS_BINDING_ABORTED"])
-    assert asyncio.run(Browser().goto(Tab("t", "s", page), "http://x/")) is True and page.calls == 3
+    assert asyncio.run(Browser().goto(Tab("t", "s", page), "http://x/")) is True
+    assert page.calls == 3
+    goto = Browser().goto(Tab("t", "s", Nav([cut] * 3)), "http://x/")
     with pytest.raises(PlaywrightError):  # cut off 3 times: report it
-        asyncio.run(Browser().goto(Tab("t", "s", Nav([cut] * 3)), "http://x/"))
+        asyncio.run(goto)
     page = Nav(["Page.goto: NS_ERROR_UNKNOWN_HOST"])  # real failures are not retried
+    goto = Browser().goto(Tab("t", "s", page), "http://x/")
     with pytest.raises(PlaywrightError):
-        asyncio.run(Browser().goto(Tab("t", "s", page), "http://x/"))
+        asyncio.run(goto)
     assert page.calls == 1
 
 
@@ -213,11 +217,9 @@ def test_refs_read_visible_child_frames_up_to_the_cap():
     assert lines[:2] == ["[1] <a> link", "[2] <button> b (frame: a.test:8802)"]
     assert lines[app.FRAMES_MAX - 1] == f"[{app.FRAMES_MAX}] <button> b (frame: a.test:8802)"
     assert lines[app.FRAMES_MAX :] == ["frame bad.test unreadable", "3 frames not read"]
-    assert (
-        total == app.FRAMES_MAX
-        and sorted(t.refs) == list(range(1, app.FRAMES_MAX + 1))
-        and t.refs[2] is kids[0]
-    )
+    assert total == app.FRAMES_MAX
+    assert sorted(t.refs) == list(range(1, app.FRAMES_MAX + 1))
+    assert t.refs[2] is kids[0]
     assert app.elements_section(lines, total).startswith(
         f"--- {total} elements ---"
     )  # notes are not refs
@@ -260,11 +262,57 @@ def test_mouse_rejects_points_outside_the_viewport(monkeypatch):
         asyncio.run(app.mouse(1, 1, CTX, action="drag", to_x=5, tab="t1"))
     with pytest.raises(ToolError, match="outside"):
         asyncio.run(app.mouse(1, 1, CTX, action="drag", to_x=5, to_y=60, tab="t1"))
-    assert not (m.click.await_count or m.down.await_count)
+    assert not m.click.await_count
+    assert not m.down.await_count
     assert asyncio.run(app.mouse(10, 20, CTX, action="right", tab="t1")) == ["done"]
-    assert m.click.await_args.args == (10, 20) and m.click.await_args.kwargs == {"button": "right"}
+    assert m.click.await_args.args == (10, 20)
+    assert m.click.await_args.kwargs == {"button": "right"}
     asyncio.run(app.mouse(10, 20, CTX, action="drag", to_x=90, to_y=20, tab="t1"))
-    assert m.down.await_count == m.up.await_count == 1 and m.move.await_args.kwargs == {"steps": 15}
+    assert m.down.await_count == m.up.await_count == 1
+    assert m.move.await_args.kwargs == {"steps": 15}
+
+
+def mouse_on_tab(monkeypatch):
+    done = []  # an entry only once the call is awaited; mock_calls lists it without
+
+    def recorded(name):
+        async def run(*args, **kw):
+            done.append(getattr(call, name)(*args, **kw))
+
+        return AsyncMock(side_effect=run)
+
+    m = SimpleNamespace(**{name: recorded(name) for name in ("move", "down", "up", "click")})
+    page = SimpleNamespace(
+        url="https://e.com/", evaluate=AsyncMock(return_value=[100, 50]), mouse=m
+    )
+    on_tab(monkeypatch, tab(page))
+    monkeypatch.setattr(app, "after_action", AsyncMock(return_value=["done"]))
+    return m, done
+
+
+def test_mouse_click_and_double_click(monkeypatch):
+    _, done = mouse_on_tab(monkeypatch)
+    asyncio.run(app.mouse(10, 20, CTX, tab="t1"))
+    asyncio.run(app.mouse(30, 40, CTX, action="double", tab="t1"))
+    assert done == [call.click(10, 20), call.click(30, 40, click_count=2)]
+
+
+def test_a_paced_drag_presses_at_its_start_and_ends_at_its_target(monkeypatch):
+    _, done = mouse_on_tab(monkeypatch)
+    asyncio.run(app.mouse(10, 20, CTX, action="drag", to_x=90, to_y=30, tab="t1"))
+    assert done == [call.move(10, 20), call.down(), call.move(90, 30, steps=15), call.up()]
+
+
+def test_a_drag_that_fails_lets_the_button_up(monkeypatch):
+    m, _ = mouse_on_tab(monkeypatch)
+    m.move.side_effect = [None, PlaywrightError("move failed")]
+
+    async def run():
+        with pytest.raises(ToolError, match=r"^move failed$"):
+            await app.mouse(10, 20, CTX, action="drag", to_x=90, to_y=30, tab="t1")
+
+    asyncio.run(run())
+    m.up.assert_awaited_once_with()
 
 
 class Request:  # hashable, as Browser.pending keys requests
@@ -300,11 +348,9 @@ def test_network_body_lookup_eviction_cap_and_redaction(monkeypatch, tmp_path):
     on_tab(monkeypatch, t)
     for _ in range(app.RING + 1):
         b._response(t, Response())
-    assert (
-        min(t.responses) == 2
-        and len(t.responses) == app.RING
-        and t.network[-1]["id"] == app.RING + 1
-    )
+    assert min(t.responses) == 2
+    assert len(t.responses) == app.RING
+    assert t.network[-1]["id"] == app.RING + 1
     with pytest.raises(ToolError, match="network id 1 unknown or evicted"):
         asyncio.run(app.network_body(1, CTX, tab="t1"))
     out = asyncio.run(app.network_body(2, CTX, tab="t1"))
@@ -319,7 +365,8 @@ def test_network_body_lookup_eviction_cap_and_redaction(monkeypatch, tmp_path):
         asyncio.run(app.network_body(t.net_seq, CTX, tab="t1"))
     b._response(t, Response(body=b"\xff\x00png"))  # not text: a file with a signed url
     top, meta = asyncio.run(app.network_body(t.net_seq, CTX, tab="t1"))
-    assert "SECRET" not in top and meta.startswith("--- file ---\nname: data.json\n")
+    assert "SECRET" not in top
+    assert meta.startswith("--- file ---\nname: data.json\n")
     assert (tmp_path / "data.json").read_bytes() == b"\xff\x00png"
 
 
@@ -352,7 +399,8 @@ def test_cookies_hide_values_delete_the_import_and_reject_malformed(monkeypatch,
     monkeypatch.setattr(app.browser, "ctx", ctx)
     (tmp_path / "jar.json").write_text(json.dumps({"cookies": jar, "origins": []}))
     out = asyncio.run(app.cookies(CTX, domain="example.com", import_file="jar.json"))
-    assert "SECRET" not in out and not (tmp_path / "jar.json").exists()
+    assert "SECRET" not in out
+    assert not (tmp_path / "jar.json").exists()
     assert out.splitlines() == [
         "imported 2 cookies from jar.json (file deleted)",
         "--- 1 cookies (domain name path expires flags; values never shown) ---",
@@ -512,9 +560,8 @@ def test_expect_guards_a_ref_that_now_points_elsewhere(monkeypatch):
     ):
         asyncio.run(app.click(1, CTX, expect="Delete account", tab="t1"))
     assert el.clicked == 0
-    assert (
-        asyncio.run(app.click(1, CTX, expect="sign IN", tab="t1")) == ["done"] and el.clicked == 1
-    )
+    assert asyncio.run(app.click(1, CTX, expect="sign IN", tab="t1")) == ["done"]
+    assert el.clicked == 1
 
 
 def test_cookie_export_round_trips_through_import(monkeypatch, tmp_path):
@@ -558,13 +605,15 @@ def test_cookie_export_round_trips_through_import(monkeypatch, tmp_path):
     out = asyncio.run(app.cookies(CTX, domain="example.com", export=True))
     assert "SECRET" not in out
     name = out.split("--- file ---\nname: ", 1)[1].split("\n", 1)[0]
-    assert name.startswith("storage-example.com-") and name.endswith(".secret.json")
+    assert name.startswith("storage-example.com-")
+    assert name.endswith(".secret.json")
     assert json.loads((tmp_path / name).read_text()) == {
         "cookies": [jar[0]],
         "origins": [state["origins"][0]],
     }
     asyncio.run(app.cookies(CTX, import_file=name))
-    assert ctx.add_cookies.await_args.args[0] == [jar[0]] and not (tmp_path / name).exists()
+    assert ctx.add_cookies.await_args.args[0] == [jar[0]]
+    assert not (tmp_path / name).exists()
 
 
 def test_click_moves_the_humanized_mouse_to_the_box_centre(monkeypatch):
@@ -591,10 +640,12 @@ def test_click_moves_the_humanized_mouse_to_the_box_centre(monkeypatch):
     on_tab(monkeypatch, t)
     monkeypatch.setattr(app, "after_action", AsyncMock(return_value=["done"]))
     asyncio.run(app.click(1, CTX, tab="t1"))
-    assert mouse.click.await_args.args == (60, 40) and el.clicked == 0
+    assert mouse.click.await_args.args == (60, 40)
+    assert el.clicked == 0
     el.box = None  # hidden or zero-size: Playwright's own click
     asyncio.run(app.click(1, CTX, tab="t1"))
-    assert mouse.click.await_count == 1 and el.clicked == 1
+    assert mouse.click.await_count == 1
+    assert el.clicked == 1
 
 
 def test_tabs_lists_a_tab_whose_page_closed_meanwhile(monkeypatch):
@@ -641,10 +692,16 @@ def test_history_navigation_clears_refs_and_observes_cooldown(monkeypatch, tool_
     assert getattr(page, method).await_count == 1
 
 
-def test_a_call_that_never_finishes_fails_and_frees_its_tab(monkeypatch):
-    """No tool call outlives CALL_MAX_S; the tab's lock is released."""
-    monkeypatch.setattr(app, "CALL_MAX_S", 0.1)
-    page = SimpleNamespace(wait_for_selector=lambda *_, **__: asyncio.Event().wait())
+@pytest.mark.parametrize(
+    "limit, work",
+    [(0.1, lambda *_, **__: asyncio.Event().wait()), (60, AsyncMock(side_effect=TimeoutError))],
+)
+def test_a_call_that_never_finishes_fails_and_frees_its_tab(monkeypatch, limit, work):
+    """No tool call outlives CALL_MAX_S; the tab's lock is released. A shorter limit inside the
+    call is reported with its own time.
+    """
+    monkeypatch.setattr(app, "CALL_MAX_S", limit)
+    page = SimpleNamespace(wait_for_selector=work)
     t = tab(page)
     b = Browser()
     b._ensure = AsyncMock()
@@ -653,12 +710,96 @@ def test_a_call_that_never_finishes_fails_and_frees_its_tab(monkeypatch):
     with pytest.raises(
         ToolError,
         match=(
-            r"^wait_for did not finish in 0\.1 s; the page or browser is not responding\. "
+            r"^wait_for did not finish in 0\.\d s; the page or browser is not responding\. "
             r"Actions were not replayed\.$"
         ),
     ):
         asyncio.run(app.wait_for(CTX, selector="#never", tab="t1"))
-    assert not t.lock.locked() and b.inflight == 0
+    assert not t.lock.locked()
+    assert b.inflight == 0
+
+
+def keyboard_tab(monkeypatch, error=None):
+    """A real Browser with one tab whose keyboard answers, or fails with `error`."""
+    keyboard = SimpleNamespace(press=AsyncMock(side_effect=error))
+    t = tab(SimpleNamespace(url="https://e.com/", evaluate=AsyncMock(), keyboard=keyboard))
+    b = Browser()
+    b._ensure, b.film = AsyncMock(), Mock()
+    b.tabs[t.id] = t
+    monkeypatch.setattr(app, "browser", b)
+    monkeypatch.setattr(app, "head", AsyncMock(return_value="tab: t1"))
+    return b, t
+
+
+@pytest.mark.parametrize("error", [None, PlaywrightError("refused")])
+def test_a_call_restores_the_callers_context_before_it_is_recorded(monkeypatch, error):
+    b, _ = keyboard_tab(monkeypatch, error)
+    seen, oks = [], []
+
+    def look(*_):
+        seen.append((TOOL_TAB.get(), TOOL_CALL.get(), app.CALL_DEADLINE.get()))
+
+    def action(_session, _client, _tool, _tab, _kwargs, ok, *_):
+        oks.append(ok)
+        look()
+
+    monkeypatch.setattr(app.db, "action", action)
+    b.film = look
+    callers = ("t9", {"tool": "outer"}, 12.5)
+
+    async def run():
+        for var, value in zip((TOOL_TAB, TOOL_CALL, app.CALL_DEADLINE), callers, strict=True):
+            var.set(value)
+        with suppress(ToolError):
+            await app.press("Enter", CTX, tab="t1")
+        look()
+
+    asyncio.run(run())
+    assert oks == [error is None]
+    assert seen == [callers] * 3  # the history row, the frame, after the call
+
+
+SLOW_PRESS = (
+    r"^press did not finish in \d+\.\d s; the page or browser is not responding\. "
+    r"Actions were not replayed\.$"
+)
+
+
+@pytest.mark.parametrize(
+    "error, told",
+    [
+        (PlaywrightError("Unknown key\nCall log:\n  - pressing"), r"^Unknown key\Z"),
+        (TimeoutError(), SLOW_PRESS),
+    ],
+)
+def test_a_failure_keeps_its_first_line_and_its_cause(monkeypatch, error, told):
+    keyboard_tab(monkeypatch, error)
+
+    async def run():
+        with pytest.raises(ToolError, match=told) as failed:
+            await app.press("Enter", CTX, tab="t1")
+        assert failed.value.__cause__ is error
+
+    asyncio.run(run())
+
+
+def test_only_page_changing_calls_leave_a_frame(monkeypatch):
+    b, t = keyboard_tab(monkeypatch)
+    monkeypatch.setattr(app, "page_text", AsyncMock(return_value="text"))
+    asyncio.run(app.snapshot(CTX, tab="t1"))
+    b.film.assert_not_called()
+    asyncio.run(app.press("Enter", CTX, tab="t1"))
+    b.film.assert_called_once_with(t, "press")
+
+
+def test_a_tab_keeps_its_first_agent_name(monkeypatch):
+    _, t = keyboard_tab(monkeypatch)
+    t.agent = "first"
+    params = SimpleNamespace(client_info=SimpleNamespace(name="second", version="1"))
+    session = SimpleNamespace(client_params=params)
+    ctx = SimpleNamespace(request_context=SimpleNamespace(request=None, session=session))
+    asyncio.run(app.press("Enter", ctx, tab="t1"))
+    assert t.agent == "first"
 
 
 @pytest.mark.parametrize("tool", ["browse", "search", "tab_new"])
@@ -723,6 +864,208 @@ def test_a_cancelled_call_on_a_given_tab_keeps_it(monkeypatch):
     assert b.tabs[t.id] is t
 
 
+@pytest.mark.parametrize("tool", ["browse", "search", "tab_new"])
+def test_a_failed_call_closes_the_tab_it_opened(monkeypatch, tool):
+    """The caller of a failed call never got the id, so its tab closes."""
+    page = SimpleNamespace(url="https://example.com/", close=AsyncMock())
+    t = tab(page)
+    t.goal = "a goal of words"
+    b = Browser()
+    b._ensure = AsyncMock()
+    monkeypatch.setattr(app, "browser", b)
+
+    async def open_tab(ctx, goal):
+        b.tabs[t.id] = t
+        return t.id
+
+    async def open_url(*_):
+        raise ValueError("HTTP 429")
+
+    monkeypatch.setattr(app, "open_tab", open_tab)
+    monkeypatch.setattr(app, "open_url", open_url)
+    args = {
+        "browse": ("https://example.com/", CTX),
+        "search": ("q", CTX),
+        "tab_new": ("a goal of words", CTX, "https://example.com/"),
+    }[tool]
+
+    async def run():
+        with pytest.raises(ToolError, match=r"^HTTP 429$"):
+            await getattr(app, tool)(*args)
+        await asyncio.gather(*b.tasks)
+
+    asyncio.run(run())
+    assert t.id not in b.tabs
+    assert b.lost[t.id][0] == "closed: the call that opened it failed"
+    page.close.assert_awaited_once()
+
+
+RATE_LIMITED = "HTTP {}; Retry-After: absent (local 5s backoff); no automatic retry."
+
+
+@pytest.mark.parametrize(
+    "engine, refusal, fallback, why",
+    [
+        ("brave", ValueError(RATE_LIMITED.format(429)), "google", "HTTP 429"),
+        ("brave", ValueError(RATE_LIMITED.format(503)), "google", "HTTP 503"),
+        ("google", ValueError(RATE_LIMITED.format(429)), "bing", "HTTP 429"),
+        (
+            "brave",
+            app.BrowserConflictError(
+                "Host cooldown on https://search.brave.com: 4.0 s left; action not attempted."
+            ),
+            "google",
+            "cooldown",
+        ),
+    ],
+)
+def test_a_refused_search_falls_back_to_another_engine_in_the_same_tab(
+    monkeypatch, engine, refusal, fallback, why
+):
+    page = SimpleNamespace(url="about:blank", close=AsyncMock())
+    t = tab(page)
+    t.goal = "a goal of words"
+    b = Browser()
+    b._ensure = AsyncMock()
+    b.tabs[t.id] = t
+    monkeypatch.setattr(app, "browser", b)
+    calls = []
+
+    async def open_url(tab_, url):
+        calls.append((tab_, url))
+        if url.startswith(app.ENGINES[engine]):
+            raise refusal
+        return f"tab: {tab_.id}\nurl: {url}"
+
+    monkeypatch.setattr(app, "open_url", open_url)
+    out = asyncio.run(app.search("rate limits", CTX, engine=engine, tab=t.id))
+    assert out.splitlines()[0] == f"engine: {fallback} ({engine}: {why}; fell back)"
+    assert out.splitlines()[1] == f"tab: {t.id}"
+    assert [u for _, u in calls] == [
+        app.ENGINES[engine] + "rate%20limits",
+        app.ENGINES[fallback] + "rate%20limits",
+    ]
+    assert all(x is t for x, _ in calls)  # the same tab, no new one
+    assert b.tabs == {t.id: t}
+
+
+def test_a_search_failing_otherwise_does_not_fall_back(monkeypatch):
+    page = SimpleNamespace(url="about:blank", close=AsyncMock())
+    t = tab(page)
+    t.goal = "a goal of words"
+    b = Browser()
+    b._ensure = AsyncMock()
+    b.tabs[t.id] = t
+    monkeypatch.setattr(app, "browser", b)
+    calls = []
+
+    async def open_url(tab_, url):
+        calls.append(url)
+        raise ValueError("navigation timeout")
+
+    monkeypatch.setattr(app, "open_url", open_url)
+    with pytest.raises(ToolError, match=r"^navigation timeout$"):
+        asyncio.run(app.search("q", CTX, engine="brave", tab=t.id))
+    assert len(calls) == 1
+
+
+@pytest.mark.parametrize(
+    "second, why",
+    [
+        (ValueError(RATE_LIMITED.format(503)), "HTTP 503"),
+        (
+            PlaywrightTimeout("Page.goto: Timeout 60000ms exceeded."),
+            "Page.goto: Timeout 60000ms exceeded",
+        ),
+        (TimeoutError(), "TimeoutError"),  # no message: its type names it
+    ],
+)
+def test_a_search_refused_by_both_engines_names_both_and_closes_its_tab(monkeypatch, second, why):
+    page = SimpleNamespace(url="about:blank", close=AsyncMock())
+    t = tab(page)
+    t.goal = "a goal of words"
+    b = Browser()
+    b._ensure = AsyncMock()
+    monkeypatch.setattr(app, "browser", b)
+
+    async def open_tab(ctx, goal):
+        b.tabs[t.id] = t
+        return t.id
+
+    async def open_url(tab_, url):
+        raise second if "google" in url else ValueError(RATE_LIMITED.format(429))
+
+    monkeypatch.setattr(app, "open_tab", open_tab)
+    monkeypatch.setattr(app, "open_url", open_url)
+    msg = f"brave: HTTP 429; google: {why}; no further fallback."
+
+    async def run():
+        with pytest.raises(ToolError) as raised:
+            await app.search("q", CTX, "a goal of words", engine="brave")
+        assert str(raised.value) == msg
+        await asyncio.gather(*b.tasks)
+
+    asyncio.run(run())
+    assert t.id not in b.tabs
+    assert b.lost[t.id][0] == f"closed: the call that opened it failed ({msg})"
+    page.close.assert_awaited_once()
+
+
+def test_a_fallback_held_by_a_challenge_elsewhere_names_its_open_tab(monkeypatch):
+    """Brave 429, then Google's warm-up finds a challenge held in another tab: the result must
+    name the tab this call opened, which stays open, or the caller can never close it."""
+    page = SimpleNamespace(url="about:blank", close=AsyncMock())
+    t = tab(page)
+    b = Browser()
+    b._ensure = AsyncMock()
+    monkeypatch.setattr(app, "browser", b)
+
+    async def open_tab(ctx, goal):
+        b.tabs[t.id] = t
+        return t.id
+
+    async def warm(tab_, url):
+        if "google" in url:
+            return WarmResult("challenge_elsewhere", challenge_tab="t2")
+        return WarmResult("skipped")
+
+    async def goto(tab_, url, referer=None):
+        raise ValueError(RATE_LIMITED.format(429))
+
+    monkeypatch.setattr(app, "open_tab", open_tab)
+    monkeypatch.setattr(b, "warm", warm)
+    monkeypatch.setattr(b, "goto", goto)
+    out = asyncio.run(app.search("q", CTX, "a goal of words", engine="brave"))
+    lines = out.splitlines()
+    assert lines[0] == "engine: google (brave: HTTP 429; fell back)"
+    assert lines[1] == f"tab: {t.id}"
+    assert lines[2].startswith("warmup: challenge preserved in tab t2;")
+    assert b.tabs == {t.id: t}
+
+
+def test_a_failed_call_on_a_given_tab_keeps_it(monkeypatch):
+    page = SimpleNamespace(url="https://example.com/", close=AsyncMock())
+    t = tab(page)
+    t.goal = "a goal of words"
+    b = Browser()
+    b._ensure = AsyncMock()
+    b.tabs[t.id] = t
+    monkeypatch.setattr(app, "browser", b)
+
+    async def open_url(*_):
+        raise ValueError("HTTP 429")
+
+    monkeypatch.setattr(app, "open_url", open_url)
+
+    async def run():
+        with pytest.raises(ToolError, match=r"^HTTP 429$"):
+            await app.browse("https://example.com/", CTX, tab=t.id)
+        assert not [x for x in b.tasks if x.get_coro().__name__ == "close_tab"]
+
+    asyncio.run(run())
+    assert b.tabs[t.id] is t
+
+
 def test_sid_stateless_runs_split_on_idle(monkeypatch: pytest.MonkeyPatch) -> None:
     """A 2026-07-28 client sends no mcp-session-id: one id per run of calls, new after idle."""
     meta = {"io.modelcontextprotocol/clientInfo": {"name": "claude-code", "version": "1"}}
@@ -769,7 +1112,8 @@ def test_settle_waits_for_dom_and_requests_to_go_quiet(quiet_at, low, high, line
         return asyncio.get_running_loop().time() - start
 
     took = asyncio.run(run())
-    assert low <= took <= high and t.ready.startswith(f"ready: {line}"), (took, t.ready)
+    assert low <= took <= high, (took, t.ready)
+    assert t.ready.startswith(f"ready: {line}"), (took, t.ready)
 
 
 def test_settle_waits_for_a_request_in_flight(monkeypatch):
@@ -786,7 +1130,8 @@ def test_settle_waits_for_a_request_in_flight(monkeypatch):
         return loop.time() - start
 
     took = asyncio.run(run())
-    assert 1.4 <= took <= 2.0 and t.ready.startswith("ready: settled"), (took, t.ready)
+    assert 1.4 <= took <= 2.0, (took, t.ready)
+    assert t.ready.startswith("ready: settled"), (took, t.ready)
 
 
 class Clearing:
@@ -820,7 +1165,11 @@ def test_browse_waits_out_a_challenge_that_clears(monkeypatch):
     monkeypatch.setattr(b, "warm", AsyncMock(return_value=WarmResult("skipped")))
     monkeypatch.setattr(b, "goto", AsyncMock(return_value=True))
     out = asyncio.run(app.open_url(t, t.page.url))
-    assert t.page.titles >= 3 and "challenge" not in out and "the answer" in out
-    assert "title: Article" in out and "ready: settled" in out
+    assert t.page.titles >= 3
+    assert "challenge" not in out
+    assert "the answer" in out
+    assert "title: Article" in out
+    assert "ready: settled" in out
     counts = b.outcomes.hosts["https://c.test"]
-    assert counts["challenge_cleared"] == 1 and 0.9 <= counts["challenge_cleared_s"] < 2
+    assert counts["challenge_cleared"] == 1
+    assert 0.9 <= counts["challenge_cleared_s"] < 2

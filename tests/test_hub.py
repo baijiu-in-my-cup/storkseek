@@ -1,6 +1,8 @@
 import asyncio
+import base64
 import json
 import threading
+import time
 from types import SimpleNamespace
 from typing import ClassVar
 from unittest.mock import AsyncMock
@@ -44,21 +46,19 @@ def test_fan_out_and_drop_oldest():
         for v in (a, other, idle):
             b.watch(v)
         b._console(tab, "error", "x")
-        assert ("console", "[error] x") in a.events and not any(
-            k == "console" for k, _ in other.events
-        )
+        assert ("console", "[error] x") in a.events
+        assert not any(k == "console" for k, _ in other.events)
         b.publish("life", "browser up")
         assert all(("life", "browser up") in v.events for v in (a, other, idle))
         for i in range(QUEUE_MAX + 5):
             a.push("console", i)
-        assert (
-            len(a.events) == QUEUE_MAX
-            and a.dropped >= 5
-            and a.events[-1] == ("console", QUEUE_MAX + 4)
-        )
+        assert len(a.events) == QUEUE_MAX
+        assert a.dropped >= 5
+        assert a.events[-1] == ("console", QUEUE_MAX + 4)
         for v in (a, other, idle):
             b.unwatch(v)
-        assert not b.overview and not b.viewers
+        assert not b.overview
+        assert not b.viewers
 
     run(go())
 
@@ -67,7 +67,8 @@ def test_frame_slot_keeps_only_latest():
     v = Viewer("t1")
     v.put_frame(b"one")
     v.put_frame(b"two")
-    assert v.frame[1] == b"two" and not v.events
+    assert v.frame[1] == b"two"
+    assert not v.events
 
 
 def test_screencast_follows_viewers_and_watching_keeps_nothing_alive():
@@ -81,7 +82,8 @@ def test_screencast_follows_viewers_and_watching_keeps_nothing_alive():
         b.watch(v2)
         await asyncio.sleep(0)
         await asyncio.sleep(0)
-        assert page.screencast.calls == ["start"] and tab.casting
+        assert page.screencast.calls == ["start"]
+        assert tab.casting
         await page.screencast.on_frame({"data": b"jpg"})
         assert v1.frame[1] == v2.frame[1] == b"jpg"
         b._console(tab, "log", "hi")
@@ -92,7 +94,8 @@ def test_screencast_follows_viewers_and_watching_keeps_nothing_alive():
         b.unwatch(v2)
         await asyncio.sleep(0)
         await asyncio.sleep(0)
-        assert page.screencast.calls == ["start", "stop"] and not tab.casting
+        assert page.screencast.calls == ["start", "stop"]
+        assert not tab.casting
         assert (tab.last_used, tab.live_seen) == (100.0, 50.0)
 
     run(go())
@@ -130,7 +133,8 @@ def test_observed_title_survives_late_reads_and_live_listing(monkeypatch, tmp_pa
         await b.challenge(tab)
         page.title.return_value = "idle SPA"
         assert (await app.dash_state())["tabs"][0]["title"] == "ordinary read"
-        assert page.title.await_count == 2 and tab.last_used == last_used
+        assert page.title.await_count == 2
+        assert tab.last_used == last_used
         assert "idle SPA" in await app.tabs.__wrapped__(None)
         assert page.title.await_count == 3
 
@@ -142,15 +146,20 @@ def test_pace_by_deadline():
     hold, due = pace(
         0.0, 10.0
     )  # first frame: not held, and the next is due now (one frame of catch-up)
-    assert hold == 0 and abs(due - 10.0) < 1e-9
+    assert hold == 0
+    assert abs(due - 10.0) < 1e-9
     hold, due = pace(10.0, 10.03)  # the frame is late, so no hold
-    assert hold == 0 and abs(due - (10.0 + f)) < 1e-9
+    assert hold == 0
+    assert abs(due - (10.0 + f)) < 1e-9
     hold, due = pace(10.0 + f, 10.0 + f / 2)
-    assert abs(hold - f / 2) < 1e-9 and abs(due - (10.0 + 2 * f)) < 1e-9
+    assert abs(hold - f / 2) < 1e-9
+    assert abs(due - (10.0 + 2 * f)) < 1e-9
     hold, due = pace(10.0 + 2 * f, 10.0 + 2.5 * f)  # late: next hold shrinks, no extra delay
-    assert hold == 0 and abs(due - (10.0 + 3 * f)) < 1e-9
+    assert hold == 0
+    assert abs(due - (10.0 + 3 * f)) < 1e-9
     hold, due = pace(10.0 + 3 * f, 12.0)  # long stall: at most one frame of catch-up
-    assert hold == 0 and abs(due - 12.0) < 1e-9
+    assert hold == 0
+    assert abs(due - 12.0) < 1e-9
 
 
 def test_network_entry_and_failure():
@@ -175,13 +184,12 @@ def test_network_entry_and_failure():
     resp = Resp()
     run(finish())
     e = tab.network[-1]
-    assert (
-        e["status"] == 200
-        and e["duration_ms"] == 42
-        and e["timing"] == {"requestStart": 5.0, "responseEnd": 42.4}
-    )
+    assert e["status"] == 200
+    assert e["duration_ms"] == 42
+    assert e["timing"] == {"requestStart": 5.0, "responseEnd": 42.4}
     b._failed(tab, Req())  # failed before any response: new ring entry
-    assert tab.network[-1]["status"] is None and tab.network[-1]["failure"] == "NS_ERROR_X"
+    assert tab.network[-1]["status"] is None
+    assert tab.network[-1]["failure"] == "NS_ERROR_X"
     assert not tab.pending
 
 
@@ -243,14 +251,16 @@ async def failures_reported(caplog):
     assert (
         "event",
         "screencast failed to start: RuntimeError('boom')",
-    ) in v.events and not tab.casting
+    ) in v.events
+    assert not tab.casting
 
     class Req:
         sizes = boom
 
     entry = {"ts": 1.0, "method": "GET", "status": 200, "type": "xhr", "url": "https://e.com/"}
     await b._sized(tab, Req(), entry)
-    assert entry["sizes_error"] == "RuntimeError('boom')" and ("net", entry) in v.events
+    assert entry["sizes_error"] == "RuntimeError('boom')"
+    assert ("net", entry) in v.events
 
     async def title():
         return "t"
@@ -280,12 +290,15 @@ def test_dashboard_thumbnail_reused_until_the_tab_changes(monkeypatch):
             app.dashboard_shot(SimpleNamespace(path_params={"tab": "t1"}, query_params=q or {}))
         ).body
 
-    assert shot() == b"one" and shot() == b"one" and page.screenshot.await_count == 1
+    assert shot() == b"one"
+    assert shot() == b"one"
+    assert page.screenshot.await_count == 1
     t.last_used += 1  # a tool call
     assert shot() == b"two"
     page.url = "https://a.test/next"  # a navigation the page made itself
     assert shot() == b"three"
-    assert shot({"full": ""}) == b"four" and page.screenshot.await_args.kwargs["quality"] == 80
+    assert shot({"full": ""}) == b"four"
+    assert page.screenshot.await_args.kwargs["quality"] == 80
 
 
 def test_dialog_plan_decides_and_never_outlives_the_action():
@@ -323,7 +336,8 @@ def test_dialog_plan_decides_and_never_outlives_the_action():
             lines == "\n<untrusted-page-content>\ndialog prompt: Name? -> accepted\ndialog"
             " confirm: Sure? -> accepted\n</untrusted-page-content>"
         )
-        assert tab.dialog_plan is None and list(tab.dialogs)[-1] == "alert: Hi -> dismissed"
+        assert tab.dialog_plan is None
+        assert list(tab.dialogs)[-1] == "alert: Hi -> dismissed"
         with app.dialog_plan(tab, "dismiss", None) as seen:
             for _ in range(150):  # past the 100-line ring
                 b._dialog(tab, Dialog("alert", "x"))
@@ -341,7 +355,8 @@ def test_background_tasks_stay_referenced_until_completion():
         assert len(b.tasks) == 1
         task = next(iter(b.tasks))
         await asyncio.sleep(0)
-        assert not task.done() and task in b.tasks
+        assert not task.done()
+        assert task in b.tasks
         release.set()
         await task
         await asyncio.sleep(0)
@@ -384,10 +399,189 @@ def test_overview_routes_share_scan_and_survive_disconnect(monkeypatch):
         assert json.loads((await app.dashboard_state(request)).body)["viewers"] == 2
         for s in streams:
             await s.aclose()
-        assert len(scans) == 1 and tab.last_used == idle
+        assert len(scans) == 1
+        assert tab.last_used == idle
         app.overview.expires = 0
         await app.dashboard_state(request)
         assert len(scans) == 2
+
+    run(go())
+
+
+STATE = {"browser": "ready"}
+
+
+class Stream:
+    """One dashboard stream of a fresh Browser, read event by event."""
+
+    def __init__(self, monkeypatch, browser_, tab_id=""):
+        monkeypatch.setattr(app, "browser", browser_)
+        monkeypatch.setattr(app, "overview", SimpleNamespace(read=AsyncMock(return_value=STATE)))
+        self.browser, self.query = browser_, f"tab={tab_id}".encode()
+
+    async def open(self):
+        """Up to its first state: the viewer is watching."""
+        request = Request({"type": "http", "query_string": self.query})
+        self.body = (await app.dashboard_events(request)).body_iterator
+        assert await self.next() == ("state", STATE)
+        (self.viewer,) = self.browser.overview
+
+    async def next(self):
+        async with asyncio.timeout(3):
+            text = await anext(self.body)
+        event, data = text.removesuffix("\n\n").split("\n")
+        return event.removeprefix("event: "), json.loads(data.removeprefix("data: "))
+
+    async def take(self, n):
+        return [await self.next() for _ in range(n)]
+
+    async def silent_until(self, kind, data):
+        """Nothing of the last round comes again: the next event is this one."""
+        waiting = asyncio.create_task(self.next())
+        await asyncio.sleep(0.02)
+        assert not waiting.done()
+        self.viewer.push(kind, data)
+        assert await waiting == (kind, data)
+
+
+def picture(data):
+    return base64.b64encode(data).decode()
+
+
+def test_a_tab_stream_starts_with_state_backlog_and_calls(monkeypatch):
+    async def go():
+        b = Browser()
+        tab = b._register(Page(), "s1")
+        tab.network.append({"url": "https://e.com/"})
+        tab.console.append("[log] hi")
+        tab.dialogs.append("alert: Hi -> dismissed")
+        for at, tool in ((2, "click"), (1, "browse")):
+            app.db.action("s1", (None, None), tool, tab.id, {"ref": at}, True, 5, at)
+        stream = Stream(monkeypatch, b, tab.id)
+        await stream.open()
+        (snap, backlog), (calls, rows) = await stream.take(2)
+        assert (snap, calls) == ("snap", "calls")
+        assert backlog == {
+            "net": [{"url": "https://e.com/"}],
+            "console": ["[log] hi"],
+            "dialogs": ["alert: Hi -> dismissed"],
+        }
+        assert [(c["at"], c["tool"], c["args"]) for c in rows] == [
+            (1, "browse", {"ref": 1}),
+            (2, "click", {"ref": 2}),
+        ]
+        await stream.body.aclose()
+
+    app.db.open()
+    try:
+        run(go())
+    finally:
+        app.db.close()
+
+
+def test_a_stream_sends_events_then_the_dropped_count_then_the_frame(monkeypatch):
+    monkeypatch.setattr(browser, "QUEUE_MAX", 2)
+
+    async def go():
+        stream = Stream(monkeypatch, Browser())
+        await stream.open()
+        stream.viewer.put_frame(b"jpg")
+        for text in ("a", "b", "c"):
+            stream.viewer.push("console", text)
+        ts = stream.viewer.frame[0]
+        assert await stream.take(4) == [
+            ("console", "b"),
+            ("console", "c"),
+            ("dropped", 1),
+            ("frame", {"ts": ts, "jpg": picture(b"jpg")}),
+        ]
+        await stream.silent_until("console", "d")
+        await stream.silent_until("console", "e")
+        await stream.body.aclose()
+
+    run(go())
+
+
+def test_what_arrives_while_the_count_or_the_frame_is_sent(monkeypatch):
+    monkeypatch.setattr(browser, "QUEUE_MAX", 1)
+
+    async def go():
+        stream = Stream(monkeypatch, Browser())
+        await stream.open()
+        for text in ("a", "b"):
+            stream.viewer.push("console", text)
+        stream.viewer.put_frame(b"one")
+        assert await stream.take(2) == [("console", "b"), ("dropped", 1)]
+        for text in ("c", "d"):  # c is dropped, and never counted
+            stream.viewer.push("console", text)
+        kind, frame = await stream.next()
+        assert (kind, frame["jpg"]) == ("frame", picture(b"one"))
+        stream.viewer.put_frame(b"two")
+        assert await stream.next() == ("console", "d")
+        kind, frame = await stream.next()
+        assert (kind, frame["jpg"]) == ("frame", picture(b"two"))
+        await stream.body.aclose()
+
+    run(go())
+
+
+def test_an_event_that_arrives_while_one_is_sent_goes_out_before_the_frame(monkeypatch):
+    async def go():
+        stream = Stream(monkeypatch, Browser())
+        await stream.open()
+        stream.viewer.push("console", "a")
+        stream.viewer.dropped = 3
+        stream.viewer.put_frame(b"jpg")
+        assert await stream.next() == ("console", "a")
+        stream.viewer.push("console", "b")
+        assert await stream.take(2) == [("console", "b"), ("dropped", 3)]
+        assert (await stream.next())[0] == "frame"
+        await stream.body.aclose()
+
+    run(go())
+
+
+def test_a_life_event_sends_state_at_the_end_of_its_round(monkeypatch):
+    async def go():
+        stream = Stream(monkeypatch, Browser())
+        await stream.open()
+        stream.viewer.push("life", "browser up")
+        stream.viewer.push("console", "a")
+        stream.viewer.put_frame(b"jpg")
+        assert [kind for kind, _ in await stream.take(4)] == ["life", "console", "frame", "state"]
+        await stream.silent_until("console", "b")
+        await stream.body.aclose()
+
+    run(go())
+
+
+def test_a_quiet_stream_sends_state_once_per_interval(monkeypatch):
+    monkeypatch.setattr(app, "STATE_EVERY", 0.1)
+
+    async def go():
+        stream = Stream(monkeypatch, Browser())
+        await stream.open()
+        assert await stream.next() == ("state", STATE)
+        first = time.monotonic()
+        assert await stream.next() == ("state", STATE)
+        assert time.monotonic() - first >= 0.08
+        await stream.body.aclose()
+
+    run(go())
+
+
+def test_a_stream_left_in_the_middle_of_a_round_is_unwatched(monkeypatch):
+    async def go():
+        b = Browser()
+        stream = Stream(monkeypatch, b, "t9")
+        await stream.open()
+        assert b.viewers == {"t9": {stream.viewer}}
+        for text in ("a", "b"):
+            stream.viewer.push("console", text)
+        assert await stream.next() == ("console", "a")
+        await stream.body.aclose()
+        assert not b.overview
+        assert not b.viewers
 
     run(go())
 
@@ -451,7 +645,8 @@ def test_overview_shutdown_drains_pending_build(monkeypatch):
         reader = asyncio.create_task(overview.read())
         await entered.wait()
         await overview.close()
-        assert not overview.pending and overview.current is None
+        assert not overview.pending
+        assert overview.current is None
         with pytest.raises(asyncio.CancelledError):
             await reader
 

@@ -17,7 +17,7 @@ from PIL import Image
 
 from storkseek import app, browser, files
 from storkseek import db as db_module
-from storkseek.browser import Browser
+from storkseek.browser import Browser, Tab
 from storkseek.db import ARG_MAX, DB, KEEP_DAYS, MIGRATIONS, now_ms, safe_args
 from storkseek.db import db as store
 
@@ -257,6 +257,29 @@ def test_tool_calls_are_recorded(monkeypatch):
         store.close()
 
 
+def test_a_cancelled_call_is_recorded_with_its_type(monkeypatch):
+    b = Browser()
+    b._ensure, b.film = AsyncMock(), lambda *_: None
+    b.tabs["t1"] = t = Tab("t1", "s", SimpleNamespace())
+    monkeypatch.setattr(app, "browser", b)
+
+    async def run():
+        waiting = asyncio.create_task(app.wait_for(None, seconds=60, tab="t1"))
+        async with asyncio.timeout(3):
+            while not t.lock.locked():
+                await asyncio.sleep(0)
+        waiting.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await waiting
+        return await store.read("SELECT tool, tab, ok, error FROM action")
+
+    store.open()
+    try:
+        assert asyncio.run(run()) == [("wait_for", "t1", 0, "CancelledError: ")]
+    finally:
+        store.close()
+
+
 def test_tabs_are_recorded_open_to_close(tmp_path, monkeypatch):
     """Browser._register / _forget are every tab's start and end (tab_new, popups, tab_close,
     reaper, crash, browser close); a tab a killed server never closed is ended on the next open.
@@ -402,7 +425,8 @@ def test_timeline_encodes_one_at_a_time(tmp_path, monkeypatch):
 
     assert asyncio.run(run()) == [(3,)]
     assert peak[0] == 1
-    assert len(names) == 3 and all(n.startswith("film") for n in names)
+    assert len(names) == 3
+    assert all(n.startswith("film") for n in names)
     store.close()
 
 
@@ -535,7 +559,8 @@ def test_old_and_new_history_frames_through_dashboard(tmp_path):
             for i, data in enumerate((old.getvalue(), browser.lossless_webp(png.getvalue())), 1):
                 store.shot("s", "t", i, "click", "about:blank", data)
                 response = await app.dashboard_history_shot(SimpleNamespace(path_params={"id": i}))
-                assert response.media_type == "image/webp" and response.body == data
+                assert response.media_type == "image/webp"
+                assert response.body == data
                 with Image.open(io.BytesIO(response.body)) as decoded:
                     assert decoded.convert("RGBA").tobytes() == image.tobytes()
 

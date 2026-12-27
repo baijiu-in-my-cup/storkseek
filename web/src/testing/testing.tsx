@@ -3,8 +3,8 @@
 import type { JSX } from "@solidjs/web";
 import { render } from "@solidjs/web";
 import { flush } from "solid-js";
+import { clearFocusData, focus, resetDash } from "../dashboard/state";
 import type { DashState, TabRow } from "../lib/types";
-import { clearFocusData, focus, resetDash } from "./state";
 
 // jsdom reflects <dialog open> but has no showModal/close (its HTMLDialogElement-impl.js is empty): the two the
 // app calls, with close firing "close" like a browser (synchronously here, a queued task in a browser)
@@ -51,6 +51,46 @@ export function mount(fn: () => JSX.Element) {
       el.remove();
     },
   };
+}
+
+/** The Fullscreen API that jsdom lacks. `calls`: the elements sent full screen. `refuse`: reject requests and exits. */
+export function stubFullscreen() {
+  const calls: Element[] = [];
+  let current: Element | null = null;
+  const change = (el: Element | null) => {
+    current = el;
+    document.dispatchEvent(new Event("fullscreenchange"));
+    flush();
+  };
+  const define = (target: object, name: string, get: () => unknown) =>
+    Object.defineProperty(target, name, { configurable: true, get });
+  define(document, "fullscreenEnabled", () => true);
+  define(document, "fullscreenElement", () => current);
+  define(document, "exitFullscreen", () => async () => {
+    if (fs.refuse) throw new TypeError("refused");
+    change(null);
+  });
+  define(
+    Element.prototype,
+    "requestFullscreen",
+    () =>
+      async function (this: Element) {
+        calls.push(this);
+        if (fs.refuse) throw new TypeError("refused");
+        change(this);
+      },
+  );
+  const fs = {
+    calls,
+    change,
+    refuse: false,
+    restore: () => {
+      for (const name of ["fullscreenEnabled", "fullscreenElement", "exitFullscreen"])
+        Reflect.deleteProperty(document, name);
+      Reflect.deleteProperty(Element.prototype, "requestFullscreen");
+    },
+  };
+  return fs;
 }
 
 export const text = (el: Element | null) => el?.textContent?.replace(/\s+/g, " ").trim() ?? "";
